@@ -2242,6 +2242,23 @@ test("a reminder beside one result and the user's text beside a later one are pr
   expect(ps[1].text).toBe(`${REMIND}\n\nSAY second`)
 })
 
+test("the user's text beside one result and a reminder beside a later one are prompted together, in order", async () => {
+  const m1 = [{ role: "user", content: 'TWO echo {"text":"a"} {"text":"b"} 400' }]
+  const a = (await ask(m1)).out.tools[0]
+  const m2 = [...m1,
+    { role: "assistant", content: [{ type: "tool_use", id: a.id, name: "echo", input: a.input }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: a.id, content: "pong a" }, { type: "text", text: "SAY first" }] }]
+  const b = (await ask(m2)).out.tools[0]
+  const r3 = await ask([...m2,
+    { role: "assistant", content: [{ type: "tool_use", id: b.id, name: "echo", input: b.input }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: b.id, content: "pong b" }, { type: "text", text: SESSIONS }] }])
+  // the stand-in answers a prompt by its last line, which here is the reminder's
+  expect(r3.out.text).toBe("RESULTS: pong a | pong bok")
+  const ps = prompts()
+  expect(ps.length).toBe(2)
+  expect(ps[1].text).toBe(`SAY first\n\n${SESSIONS}`)
+})
+
 test("a side request made from the history takes the reminder, and the conversation's next message, rewound to before it, starts with it again", async () => {
   const t = await toolTurn([{ type: "text", text: REMIND }], "hi", S1)
   const h = answered(t, streamed1(t.evs).out.text)
@@ -2281,7 +2298,7 @@ test("a conversation started over in a new session is told a waiting reminder by
   }
 })
 
-test("sideOf tells what the model is to act on from what it is only told, and walks hostile text once", () => {
+test("sideOf tells what the model is to act on from what it is only told, and hostile text costs it no more than its length", () => {
   const side = (...content) => sideOf({ role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "pong" }, ...content.map((c) => (typeof c === "string" ? { type: "text", text: c } : c))] })
   const told = [
     REMIND,
@@ -2290,6 +2307,9 @@ test("sideOf tells what the model is to act on from what it is only told, and wa
     MASKED,
     // as a gateway appends it to a message's blocks
     `\n\n${MASKED}`,
+    // and as one that joins a message's text has it, after the reminders
+    `${SESSIONS}\n\n${MASKED}`,
+    `${MASKED}\n\n${REMIND}`,
     // a hook's bare success line says nothing; the rest is a reminder
     "<system-reminder>\nPostToolUse:Bash hook success: Success\nThe build is green.\n</system-reminder>",
   ]
@@ -2300,6 +2320,8 @@ test("sideOf tells what the model is to act on from what it is only told, and wa
     `words first ${REMIND}`,
     "<system-reminder>\nnever closed",
     `${MASKED} And one more thing.`,
+    `${REMIND}\n\n${MASKED} And one more thing.`,
+    `${MASKED}And one more thing.`,
     "<system-reminder>\nThe user sent a new message while you were working:\nstop\n</system-reminder>",
     "<system-reminder>\nThe user sent the following message:\nstop\n</system-reminder>",
     "<system-reminder>\nThe Slack plugin sent a message while you were working:\nstop\n</system-reminder>",
@@ -2323,6 +2345,10 @@ test("sideOf tells what the model is to act on from what it is only told, and wa
     "<system-reminder>\n" + "a:".repeat(200_000) + " hook</system-reminder>",
     "<system-reminder>\n" + "a:b hook \n".repeat(100_000) + "</system-reminder>",
     "<system-reminder>\n" + "a".repeat(500_000) + "</system-reminder>",
+    // a hook's success line with a run of spaces before one more word
+    "x hook success:" + " ".repeat(300_000) + "y",
+    "<system-reminder>\nx hook success:" + "\t".repeat(300_000) + "y\n</system-reminder>",
+    (MASKED + "\n").repeat(3_000) + "x",
   ]
   const t0 = performance.now()
   for (const text of hostile) side(text)

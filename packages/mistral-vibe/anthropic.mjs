@@ -126,15 +126,18 @@ export function renderMessage(m) {
 }
 
 // lines a client sends beside tool results that say nothing to the model:
-// a hook's bare success line and token or budget counts (agy-cli's isNoise)
-const NOISE = /^(?:[A-Za-z][A-Za-z0-9_.-]*(?::\S+)? hook success:\s*(?:Success)?|<total_tokens>[^<]*<\/total_tokens>|Token usage: \S+; \S+ remaining|USD budget: \$\S+; \$\S+ remaining|Output tokens \u2014 turn: .+)\s*$/
+// a hook's bare success line and token or budget counts (agy-cli's isNoise).
+// It is tried on trimmed lines, so nothing in it waits for the line's end
+// after a run of spaces: two such waits side by side took a long line's
+// length squared.
+const NOISE = /^(?:[A-Za-z][A-Za-z0-9_.-]*(?::\S+)? hook success:(?:\s*Success)?|<total_tokens>[^<]*<\/total_tokens>|Token usage: \S+; \S+ remaining|USD budget: \$\S+; \$\S+ remaining|Output tokens \u2014 turn: .+)$/
 const noise = (text) => String(text ?? "").replace(/<\/?system-reminder>/g, "").split("\n").every((l) => !l.trim() || NOISE.test(l.trim()))
 
 // What a client puts beside tool results for the model to know, not to
 // answer, is text that is nothing but <system-reminder> blocks: the
 // client's own reminders, a gateway's developer message (Codex's
 // <command_sessions>), the note a gateway adds for masked values, which
-// also comes without the tag. Prompted alone, the model answers it
+// also comes without the tag, alone or after the reminders. Prompted alone, the model answers it
 // ("Understood") in a message of its own. Two things come in the same tag
 // to be acted on now: a message the user typed while the tools ran
 // (agy-cli's USER_INTERRUPTION_PREFIX), and a hook's output.
@@ -150,15 +153,17 @@ const acts = (inner) => USER_SENT.test(inner) || inner.split("\n").some((l) => H
 // the two ends, and the text is walked once.
 function reminder(text) {
   const s = String(text ?? "").trim()
-  if (s === MASKED_NOTE) return true
   let i = 0
   while (i < s.length) {
-    OPEN.lastIndex = i
-    if (!OPEN.test(s)) return false
-    const from = OPEN.lastIndex
-    const end = s.indexOf(CLOSE, from)
-    if (end < 0 || acts(s.slice(from, end))) return false
-    i = end + CLOSE.length
+    if (s.startsWith(MASKED_NOTE, i)) i += MASKED_NOTE.length
+    else {
+      OPEN.lastIndex = i
+      if (!OPEN.test(s)) return false
+      const from = OPEN.lastIndex
+      const end = s.indexOf(CLOSE, from)
+      if (end < 0 || acts(s.slice(from, end))) return false
+      i = end + CLOSE.length
+    }
     while (i < s.length && s[i].trim() === "") i++
   }
   return s.length > 0
@@ -170,9 +175,9 @@ function reminder(text) {
 // text that isn't only a reminder.
 export function sideOf(m) {
   const content = blocksOf(m?.content).filter((b) => b.type !== "tool_result")
-  const said = (b) => b.type === "image" || b.type === "document" || (b.type === "text" && !noise(b.text))
-  if (!content.some(said)) return null
-  return { role: "user", content, asks: content.some((b) => said(b) && !(b.type === "text" && reminder(b.text))) }
+  const said = content.filter((b) => b.type === "image" || b.type === "document" || (b.type === "text" && !noise(b.text)))
+  if (!said.length) return null
+  return { role: "user", content, asks: said.some((b) => !(b.type === "text" && reminder(b.text))) }
 }
 
 // imagesOf renders a message's images, including tool results, as ACP blocks.
