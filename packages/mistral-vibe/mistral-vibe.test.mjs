@@ -28,7 +28,7 @@ const { readUsage, budgetWindow } = await import("./usage.mjs")
 const { startSignIn, under } = await import("./signin.mjs")
 const { ensureVibeAcp, installVibeAcp, assetFor, noteVibeVersion, resolveVibeAcp, olderOwnCopies, upgradeOwnCopy, dropLeftovers } = await import("./install.mjs")
 const { findVibeAcp, dataDir, ownVibeAcpPath, vibeTooOld, VIBE_VERSION } = await import("./platform.mjs")
-const { Writer, toolsOf, freshPrompt, hashMessages } = await import("./anthropic.mjs")
+const { Writer, toolsOf, freshPrompt, hashMessages, sideOf } = await import("./anthropic.mjs")
 
 const servers = []
 afterEach(() => plugin.closeBridge())
@@ -2152,6 +2152,181 @@ test("a hook's bare success line beside a tool result costs no model call", asyn
     ] }])
   expect(r2.out.text).toBe("RESULT: pong")
   expect(prompts().length).toBe(1)
+})
+
+// What a client puts beside a tool result only for the model to know: its
+// own reminders, a gateway's developer message (Codex's command sessions),
+// the note a gateway adds for masked values. A model prompted with nothing
+// but that answers it ("Understood. ...") in a message after the turn's
+// answer, and reads the whole conversation a second time to do it.
+const REMIND = "<system-reminder>\nThe build is green.\n</system-reminder>"
+const MASKED = "Values written like {{NAME_ab12cd34}} are placeholders for real values. Use them exactly as written, in replies and in tool calls alike: they are filled in with the real values before anything runs. Don't ask to verify them, and don't replace them with examples."
+const SESSIONS = "<system-reminder>\n<command_sessions>\n1: idle\n</command_sessions>\n</system-reminder>"
+// toolTurn asks for a tool call and answers it with the result and side:
+// the request's events, and its messages
+const toolTurn = async (side, text = "hi", headers) => {
+  const ask1 = async (messages) => events(await (await send({ model: "mistral-medium-3.5", stream: true, system: SYSTEM, tools: TOOLS, messages }, headers ? { headers } : {})).text())
+  const m1 = [{ role: "user", content: `TOOL echo {"text":"${text}"}` }]
+  const id = streamed1(await ask1(m1)).out.tools[0].id
+  const m2 = [...m1,
+    { role: "assistant", content: [{ type: "tool_use", id, name: "echo", input: { text } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "pong" }, ...side] }]
+  return { evs: await ask1(m2), messages: m2 }
+}
+const answered = (t, text) => [...t.messages, { role: "assistant", content: [{ type: "text", text }] }]
+
+test("a reminder beside a tool result isn't prompted alone: the turn ends with its answer, and the reminder starts the user's next message", async () => {
+  const t = await toolTurn([{ type: "text", text: REMIND }, { type: "text", text: `<system-reminder>\n${MASKED}\n</system-reminder>` }])
+  const r2 = streamed1(t.evs)
+  expect(r2.out.stop).toBe("end_turn")
+  // one text block, and one prompt: the model wasn't asked about the reminder
+  expect(textBlocks(t.evs)).toEqual(["RESULT: pong"])
+  expect(prompts().length).toBe(1)
+  // as the same request without the reminder reports
+  expect(r2.usage).toEqual({ input_tokens: 100, output_tokens: 4, cache_read_input_tokens: 1000, cache_creation_input_tokens: 0 })
+  const m3 = [...answered(t, r2.out.text), { role: "user", content: "SAY next" }]
+  const r3 = await ask(m3)
+  expect(r3.out.text).toBe("next")
+  const ps = prompts()
+  expect(ps.length).toBe(2)
+  expect(ps[1].text).toBe(`${REMIND}\n<system-reminder>\n${MASKED}\n</system-reminder>\n\nSAY next`)
+  expect(ps[1].history).toBe(1)
+  expect(ps[1].sessionId).toBe(ps[0].sessionId)
+  // told once
+  const r4 = await ask([...m3, { role: "assistant", content: [{ type: "text", text: "next" }] }, { role: "user", content: "SAY more" }])
+  expect(r4.out.text).toBe("more")
+  expect(prompts().at(-1).text).toBe("SAY more")
+  expect(stubLog().filter((e) => e.kind === "in" && e.method === "_rewind/to").length).toBe(0)
+  expect(started()).toBe(1)
+})
+
+test("a gateway's note for masked values without its tag, and a client's command sessions, are reminders too", async () => {
+  const a = await toolTurn([{ type: "text", text: MASKED }], "a")
+  const b = await toolTurn([{ type: "text", text: SESSIONS }], "b")
+  expect(textBlocks(a.evs)).toEqual(["RESULT: pong"])
+  expect(textBlocks(b.evs)).toEqual(["RESULT: pong"])
+  expect(prompts().length).toBe(2)
+})
+
+test("what is to be acted on now is still prompted when the turn ends, in a reminder's tag too: the user's message, a hook's output, an image", async () => {
+  const typed = "<system-reminder>\nThe user sent a new message while you were working:\nstop and explain\n\nIMPORTANT: After completing your current task, you MUST address the user's message above. Do not ignore it.\n</system-reminder>"
+  const hook = "<system-reminder>\nPostToolUse:Bash hook additional context: lint failed in a.js\n</system-reminder>"
+  const img = { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } }
+  const a = await toolTurn([{ type: "text", text: typed }], "a")
+  const b = await toolTurn([{ type: "text", text: hook }], "b")
+  const c = await toolTurn([{ type: "text", text: REMIND }, img], "c")
+  for (const t of [a, b, c]) expect(textBlocks(t.evs)).toEqual(["RESULT: pong", "ok"])
+  const ps = prompts()
+  expect(ps.length).toBe(6)
+  expect(ps[1].text).toBe(typed)
+  expect(ps[3].text).toBe(hook)
+  expect(ps[5].text).toBe(`${REMIND}\n[image]`)
+  expect(ps[5].images).toBe(1)
+})
+
+test("a reminder beside one result and the user's text beside a later one are prompted together, in order", async () => {
+  const m1 = [{ role: "user", content: 'TWO echo {"text":"a"} {"text":"b"} 400' }]
+  const a = (await ask(m1)).out.tools[0]
+  const m2 = [...m1,
+    { role: "assistant", content: [{ type: "tool_use", id: a.id, name: "echo", input: a.input }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: a.id, content: "pong a" }, { type: "text", text: REMIND }] }]
+  const r2 = await ask(m2)
+  expect(r2.out.stop).toBe("tool_use")
+  const b = r2.out.tools[0]
+  const r3 = await ask([...m2,
+    { role: "assistant", content: [{ type: "tool_use", id: b.id, name: "echo", input: b.input }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: b.id, content: "pong b" }, { type: "text", text: "SAY second" }] }])
+  expect(r3.out.text).toBe("RESULTS: pong a | pong bsecond")
+  const ps = prompts()
+  expect(ps.length).toBe(2)
+  expect(ps[1].text).toBe(`${REMIND}\n\nSAY second`)
+})
+
+test("a side request made from the history takes the reminder, and the conversation's next message, rewound to before it, starts with it again", async () => {
+  const t = await toolTurn([{ type: "text", text: REMIND }], "hi", S1)
+  const h = answered(t, streamed1(t.evs).out.text)
+  const say = async (messages) => said(await send({ model: "mistral-medium-3.5", system: SYSTEM, tools: TOOLS, messages }, { headers: S1 }))
+  // a prompt suggestion: the history, then its own ask
+  expect(await say([...h, { role: "user", content: "SAY maybe run the tests" }])).toBe("maybe run the tests")
+  // the user's real next message: the session is rewound to before the
+  // suggestion, which took the reminder with it
+  expect(await say([...h, { role: "user", content: "SAY two" }])).toBe("two")
+  expect(await say([...h, { role: "user", content: "SAY two" }, { role: "assistant", content: [{ type: "text", text: "two" }] }, { role: "user", content: "SAY three" }])).toBe("three")
+  const ps = prompts()
+  expect(ps.slice(1).map((e) => e.text)).toEqual([`${REMIND}\n\nSAY maybe run the tests`, `${REMIND}\n\nSAY two`, "SAY three"])
+  expect(ps.map((e) => e.history)).toEqual([0, 1, 1, 2])
+  expect(new Set(ps.map((e) => e.sessionId)).size).toBe(1)
+  expect(stubLog().filter((e) => e.kind === "in" && e.method === "_rewind/to").length).toBe(1)
+})
+
+test("a conversation started over in a new session is told a waiting reminder by its history, once", async () => {
+  process.env.VIBE_BRIDGE_STUB_NO_REWIND = "1"
+  try {
+    const t = await toolTurn([{ type: "text", text: REMIND }])
+    expect(prompts().length).toBe(1)
+    // the client's history, its first answer edited: the session can't go on from it
+    const edited = [...t.messages.slice(0, -1), { role: "user", content: [{ type: "tool_result", tool_use_id: t.messages.at(-1).content[0].tool_use_id, content: "pong!" }, { type: "text", text: REMIND }] },
+      { role: "assistant", content: [{ type: "text", text: "RESULT: pong!" }] }]
+    const m3 = [...edited, { role: "user", content: "SAY next" }]
+    expect((await ask(m3)).out.text).toBe("next")
+    const ps = prompts()
+    expect(ps[1].sessionId).not.toBe(ps[0].sessionId)
+    expect(ps[1].history).toBe(0)
+    expect(ps[1].text.split("The build is green.").length - 1).toBe(1)
+    expect((await ask([...m3, { role: "assistant", content: [{ type: "text", text: "next" }] }, { role: "user", content: "SAY more" }])).out.text).toBe("more")
+    expect(prompts().at(-1).text).toBe("SAY more")
+    expect(prompts().at(-1).sessionId).toBe(ps[1].sessionId)
+  } finally {
+    delete process.env.VIBE_BRIDGE_STUB_NO_REWIND
+  }
+})
+
+test("sideOf tells what the model is to act on from what it is only told, and walks hostile text once", () => {
+  const side = (...content) => sideOf({ role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "pong" }, ...content.map((c) => (typeof c === "string" ? { type: "text", text: c } : c))] })
+  const told = [
+    REMIND,
+    `${REMIND}\n\n${SESSIONS}`,
+    '<system-reminder source="client">The build is green.</system-reminder>',
+    MASKED,
+    // as a gateway appends it to a message's blocks
+    `\n\n${MASKED}`,
+    // a hook's bare success line says nothing; the rest is a reminder
+    "<system-reminder>\nPostToolUse:Bash hook success: Success\nThe build is green.\n</system-reminder>",
+  ]
+  for (const text of told) expect([text, side(text)?.asks]).toEqual([text, false])
+  const asked = [
+    "stop and explain",
+    `${REMIND} and then words of the user's`,
+    `words first ${REMIND}`,
+    "<system-reminder>\nnever closed",
+    `${MASKED} And one more thing.`,
+    "<system-reminder>\nThe user sent a new message while you were working:\nstop\n</system-reminder>",
+    "<system-reminder>\nThe user sent the following message:\nstop\n</system-reminder>",
+    "<system-reminder>\nThe Slack plugin sent a message while you were working:\nstop\n</system-reminder>",
+    "<system-reminder>\nPostToolUse:Bash hook additional context: lint failed\n</system-reminder>",
+    "<system-reminder>\nStop hook blocking error from command: \"check\": tests are red\n</system-reminder>",
+    "<system-reminder>\nPreToolUse:Edit hook stopped continuation: not here\n</system-reminder>",
+  ]
+  for (const text of asked) expect([text, side(text)?.asks]).toEqual([text, true])
+  expect(side(REMIND, { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } }).asks).toBe(true)
+  expect(side(REMIND, "stop").asks).toBe(true)
+  expect(side("  ", "<system-reminder>Token usage: 1000/200000; 199000 remaining</system-reminder>")).toBe(null)
+  // text anyone can send: openers never closed, a tag that never ends,
+  // thousands of blocks, and lines made to backtrack in each pattern
+  const hostile = [
+    "<system-reminder>x".repeat(100_000),
+    "<system-reminder" + " ".repeat(500_000),
+    "<system-reminder>a</system-reminder>\n".repeat(50_000) + "x",
+    "<system-reminder>a</system-reminder>\n".repeat(50_000),
+    "<system-reminder>\n" + "The ".repeat(200_000) + "</system-reminder>",
+    "<system-reminder>\n" + "The user sent ".repeat(50_000) + "</system-reminder>",
+    "<system-reminder>\n" + "a:".repeat(200_000) + " hook</system-reminder>",
+    "<system-reminder>\n" + "a:b hook \n".repeat(100_000) + "</system-reminder>",
+    "<system-reminder>\n" + "a".repeat(500_000) + "</system-reminder>",
+  ]
+  const t0 = performance.now()
+  for (const text of hostile) side(text)
+  expect(performance.now() - t0).toBeLessThan(3000)
 })
 
 test("a follow-up Vibe refuses leaves the answered turn as it was, and the next request gives Vibe the history again", async () => {

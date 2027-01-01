@@ -130,12 +130,49 @@ export function renderMessage(m) {
 const NOISE = /^(?:[A-Za-z][A-Za-z0-9_.-]*(?::\S+)? hook success:\s*(?:Success)?|<total_tokens>[^<]*<\/total_tokens>|Token usage: \S+; \S+ remaining|USD budget: \$\S+; \$\S+ remaining|Output tokens \u2014 turn: .+)\s*$/
 const noise = (text) => String(text ?? "").replace(/<\/?system-reminder>/g, "").split("\n").every((l) => !l.trim() || NOISE.test(l.trim()))
 
+// What a client puts beside tool results for the model to know, not to
+// answer, is text that is nothing but <system-reminder> blocks: the
+// client's own reminders, a gateway's developer message (Codex's
+// <command_sessions>), the note a gateway adds for masked values, which
+// also comes without the tag. Prompted alone, the model answers it
+// ("Understood") in a message of its own. Two things come in the same tag
+// to be acted on now: a message the user typed while the tools ran
+// (agy-cli's USER_INTERRUPTION_PREFIX), and a hook's output.
+const USER_SENT = /(?:The user sent (?:a new message while you were working|the following message)|The [^\r\n]{1,200} plugin sent a message while you were working):/
+const HOOK_SAID = /^[A-Za-z][A-Za-z0-9_.-]*(?::\S+)? hook (?:additional context|success|blocking error(?: from command)?|stopped continuation|feedback):/
+const MASKED_NOTE = "Values written like {{NAME_ab12cd34}} are placeholders for real values. Use them exactly as written, in replies and in tool calls alike: they are filled in with the real values before anything runs. Don't ask to verify them, and don't replace them with examples."
+const OPEN = /<system-reminder(?:\s[^<>]*)?>/y
+const CLOSE = "</system-reminder>"
+const acts = (inner) => USER_SENT.test(inner) || inner.split("\n").some((l) => HOOK_SAID.test(l.trim()) && !NOISE.test(l.trim()))
+
+// reminder is whether text only tells the model something. Each tag is
+// found from where the last one closed, never by a lazy match between
+// the two ends, and the text is walked once.
+function reminder(text) {
+  const s = String(text ?? "").trim()
+  if (s === MASKED_NOTE) return true
+  let i = 0
+  while (i < s.length) {
+    OPEN.lastIndex = i
+    if (!OPEN.test(s)) return false
+    const from = OPEN.lastIndex
+    const end = s.indexOf(CLOSE, from)
+    if (end < 0 || acts(s.slice(from, end))) return false
+    i = end + CLOSE.length
+    while (i < s.length && s[i].trim() === "") i++
+  }
+  return s.length > 0
+}
+
 // sideOf is what a user message holds beside its tool results, as a user
-// message of its own, or null when that says nothing
+// message of its own, or null when that says nothing. asks is whether any
+// of it is for the model to answer or act on: an image, a document, or
+// text that isn't only a reminder.
 export function sideOf(m) {
   const content = blocksOf(m?.content).filter((b) => b.type !== "tool_result")
-  const said = content.some((b) => b.type === "image" || b.type === "document" || (b.type === "text" && !noise(b.text)))
-  return said ? { role: "user", content } : null
+  const said = (b) => b.type === "image" || b.type === "document" || (b.type === "text" && !noise(b.text))
+  if (!content.some(said)) return null
+  return { role: "user", content, asks: content.some((b) => said(b) && !(b.type === "text" && reminder(b.text))) }
 }
 
 // imagesOf renders a message's images, including tool results, as ACP blocks.

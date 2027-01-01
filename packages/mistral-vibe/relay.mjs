@@ -20,9 +20,17 @@
 // the tools ran, a system reminder, a hook's context, an image) is the
 // user's next message. ACP can't add a message to a running turn, and in
 // a tool result it would be part of the program's value (a JSON result
-// would read as a string), so it is prompted once the turn is over, in
-// the same session and response (Turn.finish). Lines that say nothing to
-// the model (a hook's bare success line, token counts) are left out.
+// would read as a string; as an embedded resource the model takes it for
+// text the tool made up, and says so), so it is prompted once the turn is
+// over, in the same session and response (Turn.finish). That is for what
+// the model is to answer or act on: the user's text, an image, a hook's
+// output. What only tells it something (sideOf's asks: a client's
+// reminder, a gateway's note) isn't prompted alone, since the model
+// answers a prompt of nothing but that with "Understood" in a message of
+// its own, after the turn's answer and for a second reading of the whole
+// conversation. It waits in the conversation (Conv.notes) and starts the
+// next prompt. Lines that say nothing to the model (a hook's bare success
+// line, token counts) are left out.
 //
 // A request whose history Vibe has (the turn it answered, then the user's
 // new message) is prompted with the new message alone; any other starts
@@ -486,12 +494,14 @@ class Turn {
     // what came beside the results is the user's next message: ACP can't
     // add it to a running turn, so it is prompted once the turn is over,
     // in the same session and response
-    if (this.aside.length) {
+    if (this.aside.some((m) => m.asks)) {
       this.base = upTo
       this.answered = reason
       this.emit("split")
       return this.send(nextPrompt(this.aside.splice(0)))
     }
+    // what only tells the model something starts the user's next prompt
+    this.conv.notes.push(...this.aside.splice(0))
     this.#end()
     this.emit("end", reason, { ...this.conv.bill(upTo), cachedWrite: this.written })
     this.conv.turnEnded(this, true)
@@ -787,6 +797,9 @@ class Conv {
     // each with, and what the session had answered before it (seen then,
     // null for the first). Rewinding to one takes the session back to that.
     this.marks = []
+    // what came beside tool results only for the model to know, not
+    // prompted yet (Turn.finish): the next prompt starts with it
+    this.notes = []
     this.opening = null // how the conversation the session started over with starts (openingOf)
     this.turn = null
     this.used = Date.now()
@@ -845,6 +858,7 @@ class Conv {
     this.sessionId = null
     this.seen = null
     this.marks = []
+    this.notes = []
     this.opening = null
   }
 
@@ -904,9 +918,10 @@ class Conv {
   }
 
   // marked is a prompt about to be sent: from what the session had
-  // answered, null for one that starts it over.
-  marked(from) {
-    this.marks.push({ seen: from, id: null })
+  // answered, null for one that starts it over, and the notes it starts
+  // with, which a rewind to before it gives back.
+  marked(from, notes = []) {
+    this.marks.push({ seen: from, id: null, notes })
     // the first is kept for starting over, and the latest few for going
     // back to (Bridge.handle looks at MARKS of them)
     if (this.marks.length > 4 * MARKS) this.marks.splice(1, this.marks.length - 1 - MARKS)
@@ -925,6 +940,7 @@ class Conv {
     }
     this.marks.length = i
     this.seen = m.seen
+    this.notes = [...m.notes]
     return true
   }
 
@@ -1276,11 +1292,15 @@ export class Bridge {
       let went = from && conv.sessionId && conv.seen === from ? from : null
       if (!went && mark !== undefined && conv.marks[mark]?.seen === from && await conv.rewind(mark)) went = from
       let prompt
+      let notes = []
       if (went) {
-        prompt = nextPrompt(messages.slice(went.count + 1))
+        notes = conv.notes.splice(0)
+        prompt = nextPrompt([...notes, ...messages.slice(went.count + 1)])
         conv.wentOn = true
       } else {
         await conv.openSession()
+        // the whole conversation is prompted, with what waited in it
+        conv.notes = []
         prompt = freshPrompt(body, tools, conv.host)
         conv.opening = openingOf(messages)
       }
@@ -1291,7 +1311,7 @@ export class Bridge {
       placeholder.check()
       const turn = new Turn(this, conv, conv.sessionId, writer, messages, tools)
       conv.turn = turn
-      conv.marked(went)
+      conv.marked(went, notes)
       watch(turn, writer, signal)
       turn.send(prompt)
     } catch (error) {
